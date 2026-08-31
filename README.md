@@ -48,6 +48,10 @@ From then on `/sw` flips between that snapshot and everything-on. The switch per
 - Direction rule: current config == snapshot → switch to everything-on; anything else → switch back to default (one-key home).
 - Packages missing from the snapshot are kept as-is instead of being dropped.
 
+## Complex-task reminder
+
+When package resources are restricted, pi-switch adds one short model-side instruction to the system prompt—no tool schemas, skills, extra UI, or extra model turn. It asks the model to check with you before tool use only for clearly complex work that could materially benefit from disabled capabilities; ordinary Q&A and small edits proceed normally. If you choose full mode, run `/sw` until it reports `everything on` (use `/sw save` first if prompted), then say `continue`; the model cannot run slash commands itself. When everything is enabled, pi-switch injects nothing.
+
 ## Notes & limitations
 
 - Only global settings (`~/.pi/agent/settings.json`) is managed; project-level `.pi/settings.json` is untouched.
@@ -60,7 +64,7 @@ From then on `/sw` flips between that snapshot and everything-on. The switch per
 node scripts/test-sw.mjs
 ```
 
-Runs the extension in a sandboxed temp home against synthetic settings and covers: missing snapshot, save, both switch directions, pi's normalized (backslash-expanded) default form, unknown arguments, and new-package preservation.
+Runs the extension in a sandboxed temp home against synthetic settings and covers snapshot handling, both switch directions, filter fingerprints, invalid input, new-package preservation, and the complex-task reminder guard.
 
 ## License
 

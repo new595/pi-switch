@@ -40,7 +40,13 @@ fs.copyFileSync(path.join(repoRoot, "extensions", "sw.ts"), stub);
 const { default: ext } = await import(pathToFileURL(stub).href);
 
 let commands = {};
-ext({ registerCommand: (n, d) => (commands[n] = d) });
+let beforeAgentStart;
+ext({
+	registerCommand: (n, d) => (commands[n] = d),
+	on: (name, handler) => {
+		if (name === "before_agent_start") beforeAgentStart = handler;
+	},
+});
 
 let reloads = 0;
 const notified = [];
@@ -49,6 +55,10 @@ const ctx = {
 	reload: async () => { reloads++; console.log("  [reload] ok"); },
 };
 const run = async (a) => { console.log(`\n>>> /sw ${a}`); await commands["sw"].handler(a, ctx); };
+const runGuard = async (systemPrompt = "base") => {
+	const result = await beforeAgentStart({ systemPrompt }, ctx);
+	return result?.systemPrompt ?? systemPrompt;
+};
 
 let failures = 0;
 const check = (name, cond) => { console.log(`  ${cond ? "PASS" : "FAIL"} — ${name}`); if (!cond) failures++; };
@@ -72,6 +82,7 @@ try {
 	check("all packages are plain strings", readPkgs().every((e) => typeof e === "string"));
 	check("announced everything-on", lastNotify().includes("everything on"));
 	check("reloaded once", reloads === 1);
+	check("all-on guard injects nothing", (await runGuard()) === "base");
 
 	console.log("\n== Scenario 4: /sw from everything-on returns to default ==");
 	await run("");
@@ -79,6 +90,11 @@ try {
 	check("others are strings (on)", formOf("npm:pkg-a") === "string" && formOf("npm:pkg-b") === "string");
 	check("announced default", lastNotify().includes("default"));
 	check("reloaded again", reloads === 2);
+	const restrictedPrompt = await runGuard();
+	check(
+		"restricted guard names package and gives accurate /sw guidance",
+		restrictedPrompt.includes("/sw") && restrictedPrompt.includes("pkg-heavy") && restrictedPrompt.includes("until it reports")
+	);
 
 	console.log("\n== Scenario 5: pi-expanded per-file form is distinct — resync then toggle ==");
 	// pi rewrites `[]` into per-file `-path` exclusions; under strict semantics
@@ -116,11 +132,15 @@ try {
 	check("no reload fired", reloads === reloadsBefore);
 
 	console.log("\n== Scenario 8: packages missing from the snapshot are preserved ==");
+	fs.writeFileSync(snapshotFile, JSON.stringify(DEFAULT_PACKAGES, null, 2));
 	const j2 = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
 	j2.packages.push("npm:pkg-new");
 	fs.writeFileSync(settingsFile, JSON.stringify(j2, null, 2));
 	await run("");
-	check("pkg-heavy back to object (off)", formOf("npm:pkg-heavy") === "object");
+	check(
+		"pkg-heavy restored to the fully-off default entry",
+		JSON.stringify(readPkgs().find((e) => e?.source === "npm:pkg-heavy")) === JSON.stringify(DEFAULT_PACKAGES[1])
+	);
 	check("pkg-new preserved as string (on)", formOf("npm:pkg-new") === "string");
 
 	console.log("\n== Scenario 9: pi-config style (absent keys) syncs to default first, then toggles ==");
@@ -133,7 +153,10 @@ try {
 	j3.packages[k] = { source: "npm:pkg-heavy", extensions: ["-index.ts"], skills: ["-skills\\x\\SKILL.md"] };
 	fs.writeFileSync(settingsFile, JSON.stringify(j3, null, 2));
 	await run("");
-	check("resynced to default snapshot", formOf("npm:pkg-heavy") === "object");
+	check(
+		"resynced to the exact default snapshot entry",
+		JSON.stringify(readPkgs().find((e) => e?.source === "npm:pkg-heavy")) === JSON.stringify(DEFAULT_PACKAGES[1])
+	);
 	await run("");
 	check("then toggled to everything-on", readPkgs().every((e) => typeof e === "string"));
 
@@ -209,6 +232,39 @@ try {
 	fs.writeFileSync(snapshotFile, "{ broken json", "utf8");
 	await run("");
 	check("corrupt snapshot error", lastNotify().includes("could not be read"));
+
+	console.log("\n== Scenario 15: soft guard is safe, concise, and capped ==");
+	fs.rmSync(settingsFile, { force: true });
+	check("missing settings guard injects nothing", (await runGuard()) === "base");
+	fs.writeFileSync(settingsFile, "{ broken json", "utf8");
+	check("malformed settings guard injects nothing", (await runGuard()) === "base");
+	fs.writeFileSync(settingsFile, JSON.stringify({ packages: "oops" }, null, 2), "utf8");
+	check("non-array packages guard injects nothing", (await runGuard()) === "base");
+	fs.writeFileSync(settingsFile, JSON.stringify({ packages: [{ source: "npm:object-on", note: true }] }, null, 2), "utf8");
+	check("object without resource filters injects nothing", (await runGuard()) === "base");
+	const manyRestricted = ["npm:pkg-6", "git:pkg-5", "npm:pkg-4", "npm:pkg-3", "npm:pkg-2", "npm:pkg-1", "npm:pkg-1"].map(
+		(source) => ({ source, extensions: [] })
+	);
+	fs.writeFileSync(settingsFile, JSON.stringify({ packages: manyRestricted }, null, 2), "utf8");
+	const manyNamesPrompt = await runGuard();
+	check(
+		"more than four restricted names are capped with +N more",
+		manyNamesPrompt.includes("pkg-1, pkg-2, pkg-3, pkg-4 +2 more") &&
+			!manyNamesPrompt.includes("pkg-5") &&
+			!manyNamesPrompt.includes("npm:")
+	);
+	check("guard remains compact", manyNamesPrompt.slice("base\n\n".length).split(/\s+/).length <= 85);
+	const longCollision = [
+		"npm:abcdefghijklmnopqrstuvwx-one",
+		"npm:abcdefghijklmnopqrstuvwx-two",
+	].map((source) => ({ source, extensions: [] }));
+	fs.writeFileSync(settingsFile, JSON.stringify({ packages: longCollision }, null, 2), "utf8");
+	const collisionPrompt = await runGuard();
+	const compactLabels = collisionPrompt.match(/restricted \(([^)]+)\)/)?.[1]?.split(", ") ?? [];
+	check(
+		"distinct long sources keep distinct compact labels after truncation",
+		compactLabels.length === 2 && new Set(compactLabels).size === 2 && compactLabels.every((name) => name.includes("~"))
+	);
 } finally {
 	fs.rmSync(home, { recursive: true, force: true });
 }

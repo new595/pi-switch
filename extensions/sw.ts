@@ -87,7 +87,62 @@ const sig = (pkgs) =>
 			.sort((a, b) => (a.s < b.s ? -1 : a.s > b.s ? 1 : a.t < b.t ? -1 : a.t > b.t ? 1 : 0))
 	);
 
+const isRestrictedPackage = (e) =>
+	e !== null && typeof e === "object" && !Array.isArray(e) && TYPES.some((k) => Array.isArray(e[k]));
+
+function sourceKey(e) {
+	const source = e?.source;
+	return typeof source === "string" ? source.trim().split(/[\\/]+/).join("/") : "unknown";
+}
+
+function shortHash(value) {
+	let hash = 2166136261;
+	for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+	return (hash >>> 0).toString(36).slice(0, 5);
+}
+
+function displayName(e, key = sourceKey(e)) {
+	const trimmed = key.replace(/^git:/i, "");
+	const raw = /^npm:/i.test(trimmed) ? trimmed.slice(4) : trimmed.split("/").filter(Boolean).slice(-2).join("/");
+	const safe = (raw || "unknown").replace(/[^A-Za-z0-9@._/+:-]/g, "_");
+	return safe.length <= 24 ? safe : `${safe.slice(0, 18)}~${shortHash(key)}`;
+}
+
+function restrictedNames(pkgs) {
+	const unique = new Map();
+	for (const entry of pkgs) {
+		if (!isRestrictedPackage(entry)) continue;
+		const key = sourceKey(entry);
+		if (!unique.has(key)) unique.set(key, displayName(entry, key));
+	}
+	return [...unique.values()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function guardInstruction(names) {
+	const shown = names.length > 4 ? `${names.slice(0, 4).join(", ")} +${names.length - 4} more` : names.join(", ");
+	return `Some pi packages are restricted (${shown}). For clearly complex work that may need them (multi-step implementation, broad refactor, research, or parallel review), ask once before tools whether to enable all with /sw. For ordinary Q&A or small edits, proceed without asking. If yes, tell the user: run /sw until it reports "everything on" (use /sw save first if prompted), then say "continue"; never execute slash commands yourself.`;
+}
+
+function readGuardPackages() {
+	try {
+		const j = readJson(settingsPath());
+		if (j === null || typeof j !== "object" || Array.isArray(j)) return null;
+		if (j.packages !== undefined && !Array.isArray(j.packages)) return null;
+		return Array.isArray(j.packages) ? j.packages : [];
+	} catch {
+		return null;
+	}
+}
+
 export default function swExtension(pi) {
+	pi.on("before_agent_start", async (event) => {
+		const packages = readGuardPackages();
+		if (packages === null) return;
+		const names = restrictedNames(packages);
+		if (names.length === 0) return;
+		return { systemPrompt: `${event.systemPrompt ?? ""}\n\n${guardInstruction(names)}` };
+	});
+
 	pi.registerCommand("sw", {
 		description: "Toggle between your default package set and everything-on (auto reload)",
 		getArgumentCompletions: (prefix) => {
